@@ -1,0 +1,29 @@
+{
+  "resultList": {
+    "result": [
+      {
+        "id": "37000001",
+        "pmid": "37000001",
+        "doi": "10.1000/ex.2023.001",
+        "title": "Gut microbiota-derived butyrate sensitizes colorectal cancer cells to ferroptosis",
+        "authorString": "Chen L, Zhang W.",
+        "pubYear": "2024",
+        "journalTitle": "Journal of Experimental Oncology",
+        "abstractText": "Gut microbiome remodeling and butyrate supplementation enhance lipid peroxidation and ferroptosis in colorectal cancer models.",
+        "pubType": "journal-article",
+        "meshHeadingList": {"meshHeading": [{"descriptorName": "Gastrointestinal Microbiome"}, {"descriptorName": "Ferroptosis"}, {"descriptorName": "Colorectal Neoplasms"}]}
+      },
+      {
+        "id": "38000005",
+        "pmid": "38000005",
+        "doi": "10.1000/ex.2025.005",
+        "title": "Unrelated cardiac arrhythmia pacing study",
+        "authorString": "Lee K.",
+        "pubYear": "2025",
+        "journalTitle": "Cardiology Today",
+        "abstractText": "Atrial fibrillation catheter ablation outcomes without oncology or microbiome involvement.",
+        "pubType": "journal-article"
+      }
+    ]
+  }
+}

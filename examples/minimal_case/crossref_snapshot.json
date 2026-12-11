@@ -1,0 +1,46 @@
+{
+  "status": "ok",
+  "message": {
+    "items": [
+      {
+        "DOI": "10.1000/ex.2023.001",
+        "title": ["Gut microbiota-derived butyrate sensitizes colorectal cancer cells to ferroptosis"],
+        "author": [{"given": "Lin", "family": "Chen"}, {"given": "Wei", "family": "Zhang"}],
+        "published-print": {"date-parts": [[2023]]},
+        "container-title": ["Journal of Experimental Oncology"],
+        "type": "journal-article",
+        "abstract": "Gut microbiome remodeling and butyrate supplementation enhance lipid peroxidation and ferroptosis in colorectal cancer models.",
+        "subject": ["Colorectal Cancer", "Ferroptosis", "Gut Microbiota"],
+        "reference": [{"DOI": "10.1000/ex.2022.002"}, {"DOI": "10.1000/external.unimported.999"}]
+      },
+      {
+        "DOI": "10.1000/ex.2022.002",
+        "title": ["Lipid peroxidation pathways and GPX4 regulation in intestinal tumors"],
+        "author": [{"given": "Ana", "family": "Silva"}],
+        "published-print": {"date-parts": [[2022]]},
+        "container-title": ["Cell Metabolism Letters"],
+        "type": "journal-article",
+        "abstract": "Mechanistic analysis of GPX4 inhibition and iron-dependent cell death in intestinal adenocarcinoma."
+      },
+      {
+        "DOI": "10.1000/ex.2018.003",
+        "title": ["Early review of gut microbiome and colorectal cancer"],
+        "author": [{"given": "John", "family": "Doe"}],
+        "published-print": {"date-parts": [[2018]]},
+        "container-title": ["Oncology Archive"],
+        "type": "review",
+        "abstract": "Discusses gut microbiome and ferroptosis hypotheses in colorectal cancer."
+      },
+      {
+        "DOI": "10.1000/ex.2024.004",
+        "title": ["Retracted: Microbial metabolites block ferroptosis in colon tumors"],
+        "author": [{"given": "Alex", "family": "Smith"}],
+        "published-print": {"date-parts": [[2024]]},
+        "container-title": ["Retracted Reports"],
+        "type": "journal-article",
+        "update-to": [{"type": "retraction", "label": "Retraction"}],
+        "abstract": "Gut microbiota and ferroptosis in colorectal cancer."
+      }
+    ]
+  }
+}

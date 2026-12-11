@@ -1,0 +1,44 @@
+{
+  "research_question": "How does gut microbiome modulation influence ferroptosis in colorectal cancer?",
+  "constraints": {
+    "start_year": 2020,
+    "end_year": 2026,
+    "excluded_types": ["erratum", "retraction", "corrigendum"],
+    "top_k": 10,
+    "source_bound_only": true
+  },
+  "concept_blocks": [
+    {
+      "id": "C1",
+      "name": "Gut Microbiome",
+      "required": true,
+      "weight": 1.0,
+      "core_terms": ["gut microbiome", "gut microbiota"],
+      "synonyms": ["intestinal microbiota", "microbial metabolites"],
+      "controlled_terms": ["Gastrointestinal Microbiome"],
+      "variants": ["microbiom*"]
+    },
+    {
+      "id": "C2",
+      "name": "Ferroptosis",
+      "required": true,
+      "weight": 1.0,
+      "core_terms": ["ferroptosis"],
+      "synonyms": ["iron-dependent cell death", "lipid peroxidation"],
+      "controlled_terms": ["Ferroptosis"],
+      "variants": ["ferroptot*"]
+    },
+    {
+      "id": "C3",
+      "name": "Colorectal Cancer",
+      "required": false,
+      "weight": 0.8,
+      "core_terms": ["colorectal cancer"],
+      "synonyms": ["colon tumors", "intestinal adenocarcinoma"],
+      "controlled_terms": ["Colorectal Neoplasms"],
+      "variants": []
+    }
+  ],
+  "exclude_terms": [],
+  "seed_identifiers": []
+}

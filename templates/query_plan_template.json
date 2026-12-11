@@ -1,0 +1,53 @@
+{
+  "research_question": "Describe the core scientific question clearly",
+  "constraints": {
+    "start_year": null,
+    "end_year": null,
+    "allowed_types": [],
+    "excluded_types": ["erratum", "retraction", "corrigendum"],
+    "languages": [],
+    "top_k": 20,
+    "source_bound_only": true
+  },
+  "concept_blocks": [
+    {
+      "id": "C1",
+      "name": "Target / Population / Object",
+      "required": true,
+      "weight": 1.0,
+      "core_terms": ["primary term"],
+      "synonyms": ["synonym 1", "abbreviation"],
+      "controlled_terms": ["MeSH or controlled descriptor"],
+      "variants": ["UK/US spelling or stem variant"]
+    },
+    {
+      "id": "C2",
+      "name": "Method / Intervention / Mechanism",
+      "required": true,
+      "weight": 1.0,
+      "core_terms": ["method term"],
+      "synonyms": ["alias"],
+      "controlled_terms": [],
+      "variants": []
+    }
+  ],
+  "exclude_terms": [],
+  "seed_identifiers": [],
+  "waves": [
+    {
+      "wave": 1,
+      "name": "high_precision_core",
+      "strategy": "AND across required concept blocks using core + controlled terms"
+    },
+    {
+      "wave": 2,
+      "name": "synonym_expansion_and_snowball",
+      "strategy": "Expand synonyms/variants + bidirectional reference/citation graph snowballing from Wave 1 seeds + reverse term mining"
+    },
+    {
+      "wave": 3,
+      "name": "gap_fill_and_relaxation",
+      "strategy": "Relax optional or least-restrictive block if recall is low; disclose empty waves honestly"
+    }
+  ]
+}
