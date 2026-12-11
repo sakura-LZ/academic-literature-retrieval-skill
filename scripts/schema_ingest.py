@@ -80,6 +80,54 @@ def parse_year(raw: Any) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def parse_iso_date(raw: Any) -> str:
+    """Parse heterogeneous date structures (Crossref date-parts, ISO strings, PubMed XML) into YYYY[-MM[-DD]]."""
+    if raw is None:
+        return ""
+    if isinstance(raw, int):
+        return str(raw) if 1800 <= raw <= 2100 else ""
+    if isinstance(raw, dict):
+        if "date-parts" in raw:
+            return parse_iso_date(raw["date-parts"])
+        if "date-time" in raw:
+            return parse_iso_date(raw["date-time"])
+        for k in ("date", "published", "issued", "year"):
+            if k in raw:
+                val = parse_iso_date(raw[k])
+                if val:
+                    return val
+        return ""
+    if isinstance(raw, list):
+        if not raw:
+            return ""
+        if isinstance(raw[0], list):
+            return parse_iso_date(raw[0])
+        parts = []
+        for x in raw[:3]:
+            try:
+                parts.append(int(x))
+            except (TypeError, ValueError):
+                break
+        if parts and 1800 <= parts[0] <= 2100:
+            if len(parts) >= 3 and 1 <= parts[1] <= 12 and 1 <= parts[2] <= 31:
+                return f"{parts[0]:04d}-{parts[1]:02d}-{parts[2]:02d}"
+            if len(parts) >= 2 and 1 <= parts[1] <= 12:
+                return f"{parts[0]:04d}-{parts[1]:02d}"
+            return f"{parts[0]:04d}"
+        return parse_iso_date(raw[0])
+    s = str(raw).strip()
+    if not s:
+        return ""
+    m = re.search(r"\b(19\d{2}|20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b", s)
+    if m:
+        return f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    m = re.search(r"\b(19\d{2}|20\d{2})[-/](\d{1,2})\b", s)
+    if m:
+        return f"{int(m.group(1)):04d}-{int(m.group(2)):02d}"
+    m = re.search(r"\b(19\d{2}|20\d{2})\b", s)
+    return m.group(1) if m else ""
+
+
 def _normalize_authors(raw: Any) -> list[str]:
     if not raw:
         return []
@@ -183,6 +231,8 @@ def _make_record(
     title: str = "",
     authors: list[str] | None = None,
     year: int | None = None,
+    epub_date: str = "",
+    print_pub_date: str = "",
     venue: str = "",
     doi: str = "",
     pmid: str = "",
@@ -201,11 +251,20 @@ def _make_record(
     citation_count: int | None = None,
     raw_id: str = "",
 ) -> dict[str, Any]:
+    norm_epub = parse_iso_date(epub_date)
+    norm_print = parse_iso_date(print_pub_date)
+    epub_yr = parse_year(norm_epub) if norm_epub else None
+    print_yr = parse_year(norm_print) if norm_print else None
+    eff_year = year if year is not None else (print_yr or epub_yr)
     return {
         "raw_id": raw_id or record_locator,
         "title": clean_text(title),
         "authors": authors or [],
-        "year": year,
+        "year": eff_year,
+        "epub_date": norm_epub,
+        "print_pub_date": norm_print,
+        "epub_year": epub_yr,
+        "print_year": print_yr,
         "venue": clean_text(venue),
         "doi": normalize_doi(doi),
         "pmid": normalize_pmid(pmid),
@@ -237,9 +296,11 @@ def _normalize_crossref_item(item: dict[str, Any], source_file: str, locator: st
     title = titles[0] if isinstance(titles, list) and titles else str(titles or "")
     containers = item.get("container-title") or []
     venue = containers[0] if isinstance(containers, list) and containers else str(containers or "")
+    epub_date = parse_iso_date(item.get("published-online") or item.get("epub"))
+    print_pub_date = parse_iso_date(item.get("published-print"))
     year = (
-        parse_year(item.get("published-print"))
-        or parse_year(item.get("published-online"))
+        parse_year(print_pub_date)
+        or parse_year(epub_date)
         or parse_year(item.get("issued"))
         or parse_year(item.get("created"))
     )
@@ -262,6 +323,8 @@ def _normalize_crossref_item(item: dict[str, Any], source_file: str, locator: st
         title=title,
         authors=_normalize_authors(item.get("author")),
         year=year,
+        epub_date=epub_date,
+        print_pub_date=print_pub_date,
         venue=venue,
         doi=item.get("DOI", ""),
         abstract=item.get("abstract", ""),
@@ -293,6 +356,8 @@ def _normalize_epmc_item(item: dict[str, Any], source_file: str, locator: str) -
         title=item.get("title", ""),
         authors=authors,
         year=parse_year(item.get("pubYear") or item.get("firstPublicationDate")),
+        epub_date=parse_iso_date(item.get("electronicPublicationDate") or item.get("firstPublicationDate")),
+        print_pub_date=parse_iso_date((item.get("journalInfo") or {}).get("printPublicationDate") or item.get("pubYear")),
         venue=item.get("journalTitle") or (item.get("journalInfo") or {}).get("journal", {}).get("title", ""),
         doi=item.get("doi", ""),
         pmid=item.get("pmid", ""),
@@ -326,7 +391,30 @@ def _normalize_generic_dict(item: dict[str, Any], source_type: str, source_file:
     if isinstance(venue, list):
         venue = venue[0] if venue else ""
     authors = _normalize_authors(item.get("authors") or item.get("author") or item.get("authorships"))
-    year = parse_year(item.get("year") or item.get("pubYear") or item.get("publication_year") or item.get("date") or item.get("published"))
+    epub_date = parse_iso_date(
+        item.get("epub_date")
+        or item.get("published_online")
+        or item.get("published-online")
+        or item.get("online_date")
+        or item.get("electronic_date")
+        or item.get("firstPublicationDate")
+    )
+    print_pub_date = parse_iso_date(
+        item.get("print_pub_date")
+        or item.get("published_print")
+        or item.get("published-print")
+        or item.get("print_date")
+        or item.get("issue_date")
+    )
+    year = parse_year(
+        item.get("year")
+        or item.get("pubYear")
+        or item.get("publication_year")
+        or print_pub_date
+        or epub_date
+        or item.get("date")
+        or item.get("published")
+    )
     refs = []
     for r in item.get("references") or item.get("referenced_works") or []:
         if isinstance(r, str):
@@ -352,6 +440,8 @@ def _normalize_generic_dict(item: dict[str, Any], source_type: str, source_file:
         title=str(title),
         authors=authors,
         year=year,
+        epub_date=epub_date,
+        print_pub_date=print_pub_date,
         venue=str(venue or ""),
         doi=item.get("doi") or item.get("DOI") or ids.get("doi", ""),
         pmid=item.get("pmid") or item.get("PMID") or ids.get("pmid", ""),
@@ -617,7 +707,15 @@ def ingest_input_directory(input_dir: str | Path) -> dict[str, Any]:
                 for idx, art in enumerate(root_el.findall(".//PubmedArticle"), 1):
                     title = "".join(art.findtext(".//ArticleTitle") or "")
                     pmid = (art.findtext(".//PMID") or "").strip()
-                    year = parse_year(art.findtext(".//PubDate/Year") or art.findtext(".//PubDate/MedlineDate"))
+                    pub_y = art.findtext(".//PubDate/Year") or ""
+                    pub_m = art.findtext(".//PubDate/Month") or ""
+                    pub_d = art.findtext(".//PubDate/Day") or ""
+                    print_pub_date = parse_iso_date("-".join(x for x in (pub_y, pub_m, pub_d) if x) or art.findtext(".//PubDate/MedlineDate"))
+                    epub_el = art.find(".//ArticleDate[@DateType='Electronic']")
+                    epub_date = ""
+                    if epub_el is not None:
+                        epub_date = parse_iso_date("-".join(x for x in (epub_el.findtext("Year") or "", epub_el.findtext("Month") or "", epub_el.findtext("Day") or "") if x))
+                    year = parse_year(print_pub_date or epub_date or art.findtext(".//PubDate/MedlineDate"))
                     journal = art.findtext(".//Journal/Title") or ""
                     abstract = " ".join(clean_text("".join(el.itertext())) for el in art.findall(".//AbstractText"))
                     doi = ""
@@ -631,6 +729,8 @@ def ingest_input_directory(input_dir: str | Path) -> dict[str, Any]:
                         record_locator=f"{rel}#PubmedArticle[{idx}]",
                         title=title,
                         year=year,
+                        epub_date=epub_date,
+                        print_pub_date=print_pub_date,
                         venue=journal,
                         doi=doi,
                         pmid=pmid,

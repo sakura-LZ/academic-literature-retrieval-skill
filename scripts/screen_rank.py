@@ -1,4 +1,4 @@
-"""Two-stage auditable screening (Rule Gate) and transparent multi-signal ranking (BM25 + concepts + provenance + graph)."""
+"""Two-stage auditable screening (Rule Gate with dual-track date boundary handling) and transparent multi-signal ranking (Title-first concept coverage + BM25 + provenance + graph + metadata)."""
 from __future__ import annotations
 
 import math
@@ -7,10 +7,10 @@ from collections import Counter
 from typing import Any
 
 FIELD_WEIGHTS = {
-    "title": 3.0,
-    "controlled": 2.2,
-    "abstract": 1.4,
-    "fulltext": 0.8,
+    "title": 3.5,
+    "controlled": 2.3,
+    "abstract": 1.3,
+    "fulltext": 0.7,
 }
 
 
@@ -27,7 +27,7 @@ def _bm25_scores(records: list[dict[str, Any]], query_terms: list[str], k1: floa
     for r in records:
         text = " ".join([
             r.get("title") or "",
-            r.get("title") or "",  # slight title boost inside lexical corpus
+            r.get("title") or "",
             " ".join(r.get("mesh_terms") or []),
             " ".join(r.get("keywords") or []),
             r.get("abstract") or "",
@@ -61,14 +61,15 @@ def screen_and_rank(
     plan: dict[str, Any],
     retrieval_out: dict[str, Any],
 ) -> dict[str, Any]:
-    constraints = plan.get("constraints") or {}
+    eff_plan = retrieval_out.get("sanitized_plan") or plan
+    constraints = eff_plan.get("constraints") or {}
     start_year = constraints.get("start_year")
     end_year = constraints.get("end_year")
     allowed_types = {str(t).lower() for t in (constraints.get("allowed_types") or []) if str(t).strip()}
     excluded_types = {str(t).lower() for t in (constraints.get("excluded_types") or []) if str(t).strip()}
     languages = {str(l).lower() for l in (constraints.get("languages") or []) if str(l).strip()}
-    exclude_terms = [str(t).strip() for t in (plan.get("exclude_terms") or []) if str(t).strip()]
-    blocks = plan.get("concept_blocks") or []
+    exclude_terms = [str(t).strip() for t in (eff_plan.get("exclude_terms") or []) if str(t).strip()]
+    blocks = eff_plan.get("concept_blocks") or []
     retrieved_by_wave = retrieval_out.get("retrieved_by_wave") or {}
     match_details = retrieval_out.get("match_details") or {}
     snowball_links = retrieval_out.get("snowball_links") or {}
@@ -76,6 +77,8 @@ def screen_and_rank(
     included_candidates: list[dict[str, Any]] = []
     excluded_records: list[dict[str, Any]] = []
     exclusion_counts: Counter[str] = Counter()
+    date_resolutions: list[dict[str, Any]] = []
+    boundary_notes: dict[str, str] = {}
 
     for r in records:
         cid = r["canonical_id"]
@@ -85,13 +88,37 @@ def screen_and_rank(
         if r.get("is_retracted"):
             reasons.append({"code": "RETRACTED_OR_WITHDRAWN", "detail": "Marked retracted/withdrawn in source metadata."})
 
-        # Hard gate 2: Year window
+        # Hard gate 2: Dual-track year window (primary year, epub_year, print_year)
         yr = r.get("year")
-        if yr is not None:
-            if start_year is not None and int(yr) < int(start_year):
-                reasons.append({"code": "OUT_OF_YEAR_RANGE", "detail": f"Year {yr} < start_year {start_year}."})
-            if end_year is not None and int(yr) > int(end_year):
-                reasons.append({"code": "OUT_OF_YEAR_RANGE", "detail": f"Year {yr} > end_year {end_year}."})
+        epub_yr = r.get("epub_year")
+        print_yr = r.get("print_year")
+        candidate_years = list(dict.fromkeys(int(y) for y in (yr, epub_yr, print_yr) if y is not None))
+        if candidate_years and (start_year is not None or end_year is not None):
+            in_window = [
+                y for y in candidate_years
+                if (start_year is None or y >= int(start_year)) and (end_year is None or y <= int(end_year))
+            ]
+            if not in_window:
+                bound_desc = f"[{start_year or '-inf'}, {end_year or '+inf'}]"
+                reasons.append({
+                    "code": "OUT_OF_YEAR_RANGE",
+                    "detail": f"All known publication years {candidate_years} fall outside {bound_desc}.",
+                })
+            elif yr is not None and int(yr) not in in_window:
+                note = (
+                    f"Retained via dual-track date boundary: primary year {yr} outside "
+                    f"[{start_year or '-inf'}, {end_year or '+inf'}], but alternate track year(s) {in_window} "
+                    f"(epub={r.get('epub_date') or 'N/A'}, print={r.get('print_pub_date') or 'N/A'}) fall within window."
+                )
+                boundary_notes[cid] = note
+                date_resolutions.append({
+                    "canonical_id": cid,
+                    "primary_year": yr,
+                    "epub_date": r.get("epub_date") or "",
+                    "print_pub_date": r.get("print_pub_date") or "",
+                    "in_window_years": in_window,
+                    "detail": note,
+                })
 
         # Hard gate 3: Document type
         dtype = (r.get("doc_type") or "").lower()
@@ -129,6 +156,8 @@ def screen_and_rank(
                 "canonical_id": cid,
                 "title": r.get("title", ""),
                 "year": r.get("year"),
+                "epub_date": r.get("epub_date", ""),
+                "print_pub_date": r.get("print_pub_date", ""),
                 "doi": r.get("doi", ""),
                 "primary_exclusion_code": primary_code,
                 "exclusion_reasons": reasons,
@@ -138,7 +167,7 @@ def screen_and_rank(
             included_candidates.append(r)
 
     # Stage 2: Transparent multi-signal scoring
-    all_query_terms = [plan.get("research_question", "")]
+    all_query_terms = [eff_plan.get("research_question", "")]
     for b in blocks:
         all_query_terms += (b.get("core_terms") or []) + (b.get("synonyms") or []) + (b.get("controlled_terms") or [])
     bm25_map = _bm25_scores(included_candidates, all_query_terms)
@@ -146,21 +175,27 @@ def screen_and_rank(
     ranked: list[dict[str, Any]] = []
     total_block_weight = sum(float(b.get("weight", 1.0)) for b in blocks) or 1.0
     block_weights = {b["id"]: float(b.get("weight", 1.0)) for b in blocks}
+    max_fw = FIELD_WEIGHTS["title"]
 
     for r in included_candidates:
         cid = r["canonical_id"]
-        md = match_details.get(cid) or {"matched_blocks": {}, "total_blocks_hit": 0, "all_required_hit": False}
+        md = match_details.get(cid) or {"matched_blocks": {}, "total_blocks_hit": 0, "all_required_hit": False, "match_tier": "none"}
         mb = md.get("matched_blocks") or {}
+        match_tier = md.get("match_tier") or "none"
 
-        # Signal 1 (0..40): Concept-block coverage & field weight
+        # Signal 1 (0..40): Concept-block coverage & Title-first tiered field weight
         cov_num = 0.0
         field_bonus = 0.0
         for bid, info in mb.items():
             w = block_weights.get(bid, 1.0)
             cov_num += w
             best_fw = max((FIELD_WEIGHTS.get(fn, 0.5) for fn in (info.get("fields") or {})), default=0.0)
-            field_bonus += (best_fw / 3.0) * w
-        concept_score = round(40.0 * (0.65 * (cov_num / total_block_weight) + 0.35 * (field_bonus / total_block_weight)), 2)
+            field_bonus += (best_fw / max_fw) * w
+        tier_boost = 2.0 if match_tier == "title_exact" else (1.0 if match_tier == "title_assisted" else 0.0)
+        concept_score = round(
+            min(40.0, 40.0 * (0.60 * (cov_num / total_block_weight) + 0.40 * (field_bonus / total_block_weight)) + tier_boost),
+            2,
+        )
 
         # Signal 2 (0..25): Lexical BM25 relevance
         bm25_norm = bm25_map.get(cid, 0.0)
@@ -184,11 +219,13 @@ def screen_and_rank(
 
         rationale_parts = []
         if mb:
-            rationale_parts.append("Matched concept blocks: " + ", ".join(f"{k}({list(v['fields'].keys())})" for k, v in mb.items()))
+            rationale_parts.append(f"Tier={match_tier}; Matched concept blocks: " + ", ".join(f"{k}({list(v['fields'].keys())})" for k, v in mb.items()))
         if s_links:
             rationale_parts.append(f"Citation-graph linked ({len(s_links)} edge(s) to seeds)")
         if n_sources > 1:
             rationale_parts.append(f"Cross-verified across {n_sources} sources ({', '.join(r['distinct_sources'])})")
+        if cid in boundary_notes:
+            rationale_parts.append(boundary_notes[cid])
         if r.get("missing_fields"):
             rationale_parts.append(f"Missing metadata disclosed: {', '.join(r['missing_fields'])}")
 
@@ -197,6 +234,8 @@ def screen_and_rank(
             "title": r.get("title", ""),
             "authors": r.get("authors") or [],
             "year": r.get("year"),
+            "epub_date": r.get("epub_date", ""),
+            "print_pub_date": r.get("print_pub_date", ""),
             "venue": r.get("venue", ""),
             "doi": r.get("doi", ""),
             "pmid": r.get("pmid", ""),
@@ -208,6 +247,7 @@ def screen_and_rank(
             "abstract": r.get("abstract", ""),
             "keywords": r.get("keywords") or [],
             "mesh_terms": r.get("mesh_terms") or [],
+            "match_tier": match_tier,
             "score": total_score,
             "score_breakdown": {
                 "concept_coverage": concept_score,
@@ -238,4 +278,5 @@ def screen_and_rank(
         "truncated_count": max(0, len(ranked) - top_k),
         "excluded_records": excluded_records,
         "exclusion_breakdown": dict(exclusion_counts),
+        "dual_track_date_resolutions": date_resolutions,
     }

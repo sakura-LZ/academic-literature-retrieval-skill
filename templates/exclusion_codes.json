@@ -1,6 +1,6 @@
 {
   "exclusion_codes": {
-    "OUT_OF_YEAR_RANGE": "Publication year falls outside the required [start_year, end_year] constraint.",
+    "OUT_OF_YEAR_RANGE": "Publication year (across primary, epub_date, and print_pub_date tracks) falls outside the required [start_year, end_year] constraint.",
     "WRONG_LANGUAGE": "Document language does not satisfy the case language constraint.",
     "WRONG_STUDY_TYPE": "Document type (e.g., editorial, erratum, corrigendum, conference abstract, patent, or disallowed preprint) violates study-type constraints.",
     "OUT_OF_SOURCE_SCOPE": "Record is outside the authorized source boundary or not grounded in any accessible evidence source.",
@@ -13,6 +13,7 @@
     "EMPTY_QUERY_RESULT": "A query wave returned zero hits; fallback relaxation or citation snowballing was triggered.",
     "METADATA_INCOMPLETE": "One or more core bibliographic fields (DOI, authors, year, venue, abstract) are absent in raw sources and left null rather than fabricated.",
     "METADATA_CONFLICT": "Multiple sources disagree on a bibliographic field; primary value selected by source priority and raw conflict preserved verbatim.",
+    "DATE_TRACK_DISCREPANCY": "Electronic/online publication date (epub_date) and print publication date (print_pub_date) fall in different years; discrepancy preserved and handled fairly at year-window boundaries.",
     "SOURCE_UNAVAILABLE_OR_OFFLINE": "External API or remote endpoint is unavailable or disabled by source-bound policy; local evidence used instead.",
     "RATE_LIMITED_OR_PERMISSION_DENIED": "Upstream source returned HTTP 401/403/429 or restricted full-text access; boundary explicitly disclosed.",
     "INCREMENTAL_IMPORT_PENDING": "Case metadata indicates an organizer-local incremental import state where additional records are not yet imported; coverage limit disclosed."

@@ -1,5 +1,5 @@
 {
-  "research_question": "Describe the core scientific question clearly",
+  "research_question": "Replace with the exact research question from /input/case.json or /input/task.md",
   "constraints": {
     "start_year": null,
     "end_year": null,
@@ -7,18 +7,19 @@
     "excluded_types": ["erratum", "retraction", "corrigendum"],
     "languages": [],
     "top_k": 20,
+    "max_required_blocks": 3,
     "source_bound_only": true
   },
   "concept_blocks": [
     {
       "id": "C1",
-      "name": "Target / Population / Object",
+      "name": "Primary Target / Population",
       "required": true,
       "weight": 1.0,
       "core_terms": ["primary term"],
       "synonyms": ["synonym 1", "abbreviation"],
-      "controlled_terms": ["MeSH or controlled descriptor"],
-      "variants": ["UK/US spelling or stem variant"]
+      "controlled_terms": ["MeSH or controlled descriptor (auto-mirrored to free-text)"],
+      "variants": ["UK/US spelling or stem* (>=4 prefix chars)"]
     },
     {
       "id": "C2",
@@ -29,6 +30,16 @@
       "synonyms": ["alias"],
       "controlled_terms": [],
       "variants": []
+    },
+    {
+      "id": "C3",
+      "name": "Secondary Qualifier / Context (optional to avoid over-constraining AND)",
+      "required": false,
+      "weight": 0.7,
+      "core_terms": ["optional qualifier"],
+      "synonyms": [],
+      "controlled_terms": [],
+      "variants": []
     }
   ],
   "exclude_terms": [],
@@ -36,13 +47,13 @@
   "waves": [
     {
       "wave": 1,
-      "name": "high_precision_core",
-      "strategy": "AND across required concept blocks using core + controlled terms"
+      "name": "high_precision_core_title_first",
+      "strategy": "AND across <=3 required concept blocks using core + auto-mirrored controlled terms, prioritizing Title hits over Abstract/Topic-only hits"
     },
     {
       "wave": 2,
       "name": "synonym_expansion_and_snowball",
-      "strategy": "Expand synonyms/variants + bidirectional reference/citation graph snowballing from Wave 1 seeds + reverse term mining"
+      "strategy": "Expand synonyms/variants (>=4-char wildcard prefix, subsumed phrases pruned) + bidirectional reference/citation graph snowballing from Wave 1 seeds + reverse term mining"
     },
     {
       "wave": 3,

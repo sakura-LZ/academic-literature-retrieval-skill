@@ -1,7 +1,8 @@
-"""Concept-block query planning, multi-wave retrieval, reverse term mining, and bidirectional citation snowballing."""
+"""Concept-block query planning, V2 sanitization, multi-DB dual-track query export, multi-wave retrieval, reverse term mining, and bidirectional citation snowballing."""
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+import copy
 import re
 from typing import Any
 
@@ -15,9 +16,139 @@ STOPWORDS = {
     "literature", "academic", "scientific", "relevant", "related", "recent", "published", "between", "after",
 }
 
+MIN_WILDCARD_PREFIX_LEN = 4
+DEFAULT_MAX_REQUIRED_BLOCKS = 3
+
 
 def _tokenize(text: str) -> list[str]:
     return re.findall(r"[a-z0-9][a-z0-9\-]{1,}", (text or "").lower())
+
+
+def _is_valid_wildcard(term: str) -> bool:
+    t = term.strip()
+    if "*" not in t:
+        return True
+    prefix = t.split("*", 1)[0].strip()
+    alnum_prefix = re.sub(r"[^a-zA-Z0-9]+", "", prefix)
+    return len(alnum_prefix) >= MIN_WILDCARD_PREFIX_LEN
+
+
+def _prune_subsumed_phrases(terms: list[str], reference_terms: list[str] | None = None) -> tuple[list[str], list[dict[str, str]]]:
+    """Drop longer multi-word phrases subsumed by a shorter whole-word term in the same OR block."""
+    pool = list(reference_terms) if reference_terms is not None else list(terms)
+    short_anchors = [
+        t.strip() for t in pool
+        if t.strip() and "*" not in t and len(t.strip()) >= 3
+    ]
+    kept: list[str] = []
+    pruned: list[dict[str, str]] = []
+    for t in terms:
+        ts = t.strip()
+        if not ts:
+            continue
+        ts_low = ts.lower()
+        subsumed_by = None
+        if " " in ts_low and "*" not in ts_low:
+            for anc in short_anchors:
+                anc_low = anc.lower()
+                if anc_low == ts_low or len(anc_low) >= len(ts_low):
+                    continue
+                if re.search(rf"\b{re.escape(anc_low)}\b", ts_low):
+                    subsumed_by = anc
+                    break
+        if subsumed_by:
+            pruned.append({"pruned": ts, "subsumed_by": subsumed_by})
+        else:
+            kept.append(ts)
+    return list(dict.fromkeys(kept)), pruned
+
+
+def sanitize_query_plan(plan: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Apply V2 deterministic query hygiene without mutating caller's dict.
+
+    1. Cap required AND concept blocks at <= max_required_blocks (default 3); demote excess to optional.
+    2. Guard wildcard '*' terms with < 4 alphanumeric prefix chars.
+    3. Prune redundant multi-word phrases subsumed by shorter terms in the same OR block.
+    4. Auto-mirror controlled_terms (MeSH) into free-text matching so unindexed recent papers are not missed.
+    """
+    clean = copy.deepcopy(plan)
+    constraints = clean.setdefault("constraints", {})
+    max_req = int(constraints.get("max_required_blocks") or DEFAULT_MAX_REQUIRED_BLOCKS)
+    blocks = clean.get("concept_blocks") or []
+
+    audit: dict[str, Any] = {
+        "max_required_blocks": max_req,
+        "demoted_blocks": [],
+        "blocked_wildcards": [],
+        "pruned_redundant_phrases": [],
+        "mirrored_controlled_terms": [],
+    }
+
+    # 1. Core AND block cap (<= 3 by default): keep highest-weight required blocks
+    req_indices = [i for i, b in enumerate(blocks) if b.get("required")]
+    if len(req_indices) > max_req:
+        ranked_req = sorted(req_indices, key=lambda idx: (-float(blocks[idx].get("weight", 1.0)), idx))
+        keep_set = set(ranked_req[:max_req])
+        for idx in req_indices:
+            if idx not in keep_set:
+                blocks[idx]["required"] = False
+                blocks[idx]["demoted_from_required"] = True
+                audit["demoted_blocks"].append({
+                    "block_id": blocks[idx].get("id", f"C{idx+1}"),
+                    "block_name": blocks[idx].get("name", ""),
+                    "reason": f"Exceeded max_required_blocks ({max_req}); demoted to optional screening/ranking facet.",
+                })
+
+    # 2-4. Per-block wildcard guard, phrase de-redundancy, and MeSH->free-text mirroring
+    for blk in blocks:
+        bid = blk.get("id", "")
+        for field in ("core_terms", "synonyms", "variants"):
+            raw_list = [str(x).strip() for x in (blk.get(field) or []) if str(x).strip()]
+            safe_list: list[str] = []
+            for term in raw_list:
+                if not _is_valid_wildcard(term):
+                    audit["blocked_wildcards"].append({
+                        "block_id": bid,
+                        "field": field,
+                        "term": term,
+                        "reason": f"Wildcard prefix shorter than {MIN_WILDCARD_PREFIX_LEN} characters.",
+                    })
+                else:
+                    safe_list.append(term)
+            blk[field] = list(dict.fromkeys(safe_list))
+
+        controlled = list(dict.fromkeys(str(x).strip() for x in (blk.get("controlled_terms") or []) if str(x).strip()))
+        blk["controlled_terms"] = controlled
+
+        # Auto-mirror controlled terms into free-text pool (recorded for audit)
+        existing_lower = {t.lower() for t in blk.get("core_terms", []) + blk.get("synonyms", []) + blk.get("variants", [])}
+        mirrored = []
+        for ct in controlled:
+            if ct.lower() not in existing_lower:
+                mirrored.append(ct)
+                audit["mirrored_controlled_terms"].append({"block_id": bid, "term": ct})
+        blk["mirrored_free_terms"] = mirrored
+
+        # Prune redundant phrases within core_terms, then within synonyms/variants against core+synonyms
+        core_kept, core_pruned = _prune_subsumed_phrases(blk["core_terms"], blk["core_terms"])
+        blk["core_terms"] = core_kept
+        for pr in core_pruned:
+            audit["pruned_redundant_phrases"].append({"block_id": bid, "field": "core_terms", **pr})
+
+        anchor_pool = blk["core_terms"] + blk["controlled_terms"] + blk["synonyms"]
+        syn_kept, syn_pruned = _prune_subsumed_phrases(blk["synonyms"], anchor_pool)
+        blk["synonyms"] = syn_kept
+        for pr in syn_pruned:
+            audit["pruned_redundant_phrases"].append({"block_id": bid, "field": "synonyms", **pr})
+
+        var_kept, var_pruned = _prune_subsumed_phrases(blk["variants"], anchor_pool + blk["variants"])
+        blk["variants"] = var_kept
+        for pr in var_pruned:
+            audit["pruned_redundant_phrases"].append({"block_id": bid, "field": "variants", **pr})
+
+    clean["concept_blocks"] = blocks
+    clean["plan_audit"] = audit
+    return clean, audit
 
 
 def _term_pattern(term: str) -> re.Pattern[str]:
@@ -56,6 +187,7 @@ def auto_plan_from_case(case_data: dict[str, Any], task_md: str = "") -> dict[st
     constraints.setdefault("excluded_types", case_data.get("excluded_types") or ["erratum", "retraction", "corrigendum"])
     constraints.setdefault("languages", case_data.get("languages") or [])
     constraints.setdefault("top_k", case_data.get("top_k") or 20)
+    constraints.setdefault("max_required_blocks", DEFAULT_MAX_REQUIRED_BLOCKS)
     constraints.setdefault("source_bound_only", True)
 
     blocks = []
@@ -86,7 +218,6 @@ def auto_plan_from_case(case_data: dict[str, Any], task_md: str = "") -> dict[st
                 })
 
     if not blocks:
-        # Extract explicit keywords if provided, otherwise split salient terms from question
         kws = case_data.get("keywords") or case_data.get("seed_terms") or []
         if isinstance(kws, list) and kws:
             mid = max(1, len(kws) // 2)
@@ -108,22 +239,36 @@ def auto_plan_from_case(case_data: dict[str, Any], task_md: str = "") -> dict[st
                     {"id": "C1", "name": "Core Concept", "required": True, "weight": 1.0, "core_terms": uniq, "synonyms": [], "controlled_terms": [], "variants": []},
                 ]
 
-    return {
+    raw_plan = {
         "research_question": question,
         "constraints": constraints,
         "concept_blocks": blocks,
         "exclude_terms": list(case_data.get("exclude_terms") or []),
         "seed_identifiers": list(case_data.get("seed_identifiers") or case_data.get("seed_dois") or []),
     }
+    clean_plan, _ = sanitize_query_plan(raw_plan)
+    return clean_plan
+
+
+def _quote_if_phrase(term: str) -> str:
+    t = term.strip()
+    if "*" in t:
+        return t
+    return f'"{t}"'
 
 
 def build_database_queries(plan: dict[str, Any], include_expanded: bool = True) -> dict[str, str]:
-    """Generate auditable boolean query strings across PubMed, EuropePMC, OpenAlex, and Crossref syntax."""
-    blocks = plan.get("concept_blocks") or []
+    """Generate explicitly parenthesized, dual-track boolean queries across PubMed, EuropePMC, WOS, Scopus, Google Scholar, OpenAlex, and Crossref."""
+    clean_plan, _ = sanitize_query_plan(plan)
+    all_blocks = clean_plan.get("concept_blocks") or []
+    req_blocks = [b for b in all_blocks if b.get("required")]
+    active_blocks = req_blocks if req_blocks else all_blocks
+
     groups: list[list[str]] = []
     mesh_groups: list[list[str]] = []
-    for blk in blocks:
-        terms = list(blk.get("core_terms") or [])
+    for blk in active_blocks:
+        # Auto-mirror controlled_terms into free-text terms so recent unindexed papers are captured
+        terms = list(blk.get("core_terms") or []) + list(blk.get("controlled_terms") or [])
         if include_expanded:
             terms += list(blk.get("synonyms") or []) + list(blk.get("variants") or [])
         terms = list(dict.fromkeys(t.strip() for t in terms if str(t).strip()))
@@ -133,38 +278,97 @@ def build_database_queries(plan: dict[str, Any], include_expanded: bool = True) 
             mesh_groups.append(mesh)
 
     if not groups:
-        q = str(plan.get("research_question") or "").strip()
-        return {"boolean_canonical": q, "pubmed": q, "europepmc": q, "openalex": q, "crossref": q}
+        q = str(clean_plan.get("research_question") or "").strip()
+        return {
+            "boolean_canonical": q,
+            "pubmed": q,
+            "pubmed_title_first": q,
+            "europepmc": q,
+            "wos": q,
+            "wos_title_first": q,
+            "scopus": q,
+            "google_scholar": q,
+            "openalex": q,
+            "crossref": q,
+        }
 
-    c = plan.get("constraints") or {}
+    c = clean_plan.get("constraints") or {}
     sy, ey = c.get("start_year"), c.get("end_year")
+    excl = [str(e).strip() for e in (clean_plan.get("exclude_terms") or []) if str(e).strip()]
 
-    pm_parts, epmc_parts, oa_parts, canon_parts = [], [], [], []
+    pm_parts, pm_ti_parts, epmc_parts, wos_parts, wos_ti_parts, scopus_parts, gs_parts, oa_parts, canon_parts = (
+        [], [], [], [], [], [], [], [], []
+    )
     for terms, mesh in zip(groups, mesh_groups):
         pm_or = [f'"{t}"[Title/Abstract]' if "*" not in t else f"{t}[Title/Abstract]" for t in terms]
         pm_or += [f'"{m}"[MeSH Terms]' for m in mesh]
+        pm_ti_or = [f'"{t}"[Title]' if "*" not in t else f"{t}[Title]" for t in terms]
+
         epmc_or = [f'TITLE_ABS:"{t}"' if "*" not in t else f"TITLE_ABS:{t}" for t in terms]
         epmc_or += [f'KW:"{m}"' for m in mesh]
-        all_plain = list(dict.fromkeys([t.replace("*", "") for t in terms + mesh if t.replace("*", "").strip()]))
-        oa_or = [f'"{t}"' for t in all_plain]
-        pm_parts.append("(" + " OR ".join(pm_or) + ")")
-        epmc_parts.append("(" + " OR ".join(epmc_or) + ")")
-        oa_parts.append("(" + " OR ".join(oa_or) + ")")
-        canon_parts.append("(" + " OR ".join(all_plain) + ")")
 
-    pm_q = " AND ".join(pm_parts)
-    epmc_q = " AND ".join(epmc_parts)
-    oa_q = " AND ".join(oa_parts)
+        wos_or = [_quote_if_phrase(t) for t in terms]
+        scopus_or = [_quote_if_phrase(t) for t in terms]
+
+        all_plain = list(dict.fromkeys([t.replace("*", "") for t in terms if t.replace("*", "").strip()]))
+        gs_or = [f'"{t}"' if " " in t else t for t in all_plain[:5]]
+        oa_or = [f'"{t}"' for t in all_plain]
+
+        pm_parts.append("(" + " OR ".join(dict.fromkeys(pm_or)) + ")")
+        pm_ti_parts.append("(" + " OR ".join(dict.fromkeys(pm_ti_or)) + ")")
+        epmc_parts.append("(" + " OR ".join(dict.fromkeys(epmc_or)) + ")")
+        wos_parts.append("TS=(" + " OR ".join(dict.fromkeys(wos_or)) + ")")
+        wos_ti_parts.append("TI=(" + " OR ".join(dict.fromkeys(wos_or)) + ")")
+        scopus_parts.append("TITLE-ABS-KEY(" + " OR ".join(dict.fromkeys(scopus_or)) + ")")
+        gs_parts.append("(" + " OR ".join(dict.fromkeys(gs_or)) + ")")
+        oa_parts.append("(" + " OR ".join(dict.fromkeys(oa_or)) + ")")
+        canon_parts.append("(" + " OR ".join(dict.fromkeys(all_plain)) + ")")
+
+    # Explicit outer parentheses prevent cross-DB precedence ambiguity (PubMed L->R vs WOS NOT>AND>OR)
+    pm_core = "(" + " AND ".join(pm_parts) + ")"
+    pm_ti_core = "(" + " AND ".join(pm_ti_parts) + ")"
+    epmc_core = "(" + " AND ".join(epmc_parts) + ")"
+    wos_core = "(" + " AND ".join(wos_parts) + ")"
+    wos_ti_core = "(" + " AND ".join(wos_ti_parts) + ")"
+    scopus_core = "(" + " AND ".join(scopus_parts) + ")"
+    gs_core = " ".join(gs_parts)
+    oa_core = "(" + " AND ".join(oa_parts) + ")"
+    canon_core = "(" + " AND ".join(canon_parts) + ")"
+
+    if excl:
+        pm_not = "(" + " OR ".join(f'"{e}"[Title/Abstract]' for e in excl) + ")"
+        pm_core = f"({pm_core} NOT {pm_not})"
+        pm_ti_core = f"({pm_ti_core} NOT {pm_not})"
+        epmc_not = "(" + " OR ".join(f'TITLE_ABS:"{e}"' for e in excl) + ")"
+        epmc_core = f"({epmc_core} NOT {epmc_not})"
+        wos_not = "TS=(" + " OR ".join(f'"{e}"' for e in excl) + ")"
+        wos_core = f"({wos_core} NOT {wos_not})"
+        wos_ti_core = f"({wos_ti_core} NOT {wos_not})"
+        scopus_not = "TITLE-ABS-KEY(" + " OR ".join(f'"{e}"' for e in excl) + ")"
+        scopus_core = f"({scopus_core} AND NOT {scopus_not})"
+        gs_core = gs_core + " " + " ".join(f'-"{e}"' if " " in e else f"-{e}" for e in excl)
+        canon_core = f"({canon_core} NOT (" + " OR ".join(excl) + "))"
+
     if sy and ey:
-        pm_q += f' AND ("{sy}/01/01"[Date - Publication] : "{ey}/12/31"[Date - Publication])'
-        epmc_q += f" AND FIRST_PDATE:[{sy}-01-01 TO {ey}-12-31]"
-        oa_q = f"title_and_abstract.search:{oa_q},from_publication_date:{sy}-01-01,to_publication_date:{ey}-12-31"
+        pm_core = f'({pm_core} AND ("{sy}/01/01"[Date - Publication] : "{ey}/12/31"[Date - Publication]))'
+        pm_ti_core = f'({pm_ti_core} AND ("{sy}/01/01"[Date - Publication] : "{ey}/12/31"[Date - Publication]))'
+        epmc_core = f"({epmc_core} AND FIRST_PDATE:[{sy}-01-01 TO {ey}-12-31])"
+        wos_core = f"({wos_core} AND PY=({sy}-{ey}))"
+        wos_ti_core = f"({wos_ti_core} AND PY=({sy}-{ey}))"
+        scopus_core = f"({scopus_core} AND PUBYEAR > {int(sy) - 1} AND PUBYEAR < {int(ey) + 1})"
+        oa_core = f"title_and_abstract.search:{oa_core},from_publication_date:{sy}-01-01,to_publication_date:{ey}-12-31"
+
     crossref_q = " ".join(dict.fromkeys(t.replace("*", "") for g in groups for t in g[:3]))
     return {
-        "boolean_canonical": " AND ".join(canon_parts),
-        "pubmed": pm_q,
-        "europepmc": epmc_q,
-        "openalex": oa_q,
+        "boolean_canonical": canon_core,
+        "pubmed": pm_core,
+        "pubmed_title_first": pm_ti_core,
+        "europepmc": epmc_core,
+        "wos": wos_core,
+        "wos_title_first": wos_ti_core,
+        "scopus": scopus_core,
+        "google_scholar": gs_core,
+        "openalex": oa_core,
         "crossref": crossref_q,
     }
 
@@ -194,10 +398,11 @@ def match_record_to_blocks(rec: dict[str, Any], blocks: list[dict[str, Any]], us
     }
     matched_blocks: dict[str, dict[str, Any]] = {}
     for blk in blocks:
+        # Controlled terms are always auto-mirrored into free-text matching
         terms = list(blk.get("core_terms") or []) + list(blk.get("controlled_terms") or [])
         if use_expanded:
             terms += list(blk.get("synonyms") or []) + list(blk.get("variants") or [])
-        terms = list(dict.fromkeys(str(t).strip() for t in terms if str(t).strip()))
+        terms = list(dict.fromkeys(str(t).strip() for t in terms if str(t).strip() and _is_valid_wildcard(str(t))))
         hits_by_field: dict[str, list[str]] = {}
         for fname, ftext in fields.items():
             if not ftext:
@@ -213,12 +418,31 @@ def match_record_to_blocks(rec: dict[str, Any], blocks: list[dict[str, Any]], us
             }
     req_ids = [b["id"] for b in blocks if b.get("required")]
     req_hit = [bid for bid in req_ids if bid in matched_blocks]
+    title_blocks_hit = sum(1 for info in matched_blocks.values() if "title" in (info.get("fields") or {}))
+    req_title_hit = sum(1 for bid in req_hit if "title" in (matched_blocks[bid].get("fields") or {}))
+    all_req = (len(req_ids) == 0 and len(matched_blocks) > 0) or (len(req_ids) > 0 and len(req_hit) == len(req_ids))
+
+    if all_req:
+        if (len(req_ids) > 0 and req_title_hit == len(req_ids)) or (len(req_ids) == 0 and title_blocks_hit > 0):
+            match_tier = "title_exact"
+        elif req_title_hit > 0 or title_blocks_hit > 0:
+            match_tier = "title_assisted"
+        else:
+            match_tier = "abstract_topic_only"
+    elif matched_blocks:
+        match_tier = "partial"
+    else:
+        match_tier = "none"
+
     return {
         "matched_blocks": matched_blocks,
         "required_total": len(req_ids),
         "required_hit": len(req_hit),
-        "all_required_hit": (len(req_ids) == 0 and len(matched_blocks) > 0) or (len(req_ids) > 0 and len(req_hit) == len(req_ids)),
+        "all_required_hit": all_req,
         "total_blocks_hit": len(matched_blocks),
+        "title_blocks_hit": title_blocks_hit,
+        "required_title_hit": req_title_hit,
+        "match_tier": match_tier,
     }
 
 
@@ -234,8 +458,8 @@ def build_citation_graph(
             if k:
                 id_map[str(k).strip().lower()] = cid
 
-    forward: dict[str, set[str]] = defaultdict(set)   # cid -> papers that cite cid
-    backward: dict[str, set[str]] = defaultdict(set)  # cid -> papers that cid references
+    forward: dict[str, set[str]] = defaultdict(set)
+    backward: dict[str, set[str]] = defaultdict(set)
     external_refs: dict[str, set[str]] = defaultdict(set)
 
     for r in records:
@@ -286,28 +510,38 @@ def run_multi_wave_retrieval(
     plan: dict[str, Any],
     graph: dict[str, Any],
 ) -> dict[str, Any]:
-    """Execute deterministic 3-wave retrieval + bidirectional snowballing over canonical records."""
-    blocks = plan.get("concept_blocks") or []
+    """Execute deterministic 3-wave retrieval (Title-First -> Title/Abstract -> Snowball -> Relaxation) over canonical records."""
+    clean_plan, plan_audit = sanitize_query_plan(plan)
+    blocks = clean_plan.get("concept_blocks") or []
     by_id = {r["canonical_id"]: r for r in records}
     wave_logs: list[dict[str, Any]] = []
     retrieved_by_wave: dict[str, list[str]] = defaultdict(list)
     match_details: dict[str, dict[str, Any]] = {}
     anomalies: list[str] = []
 
-    # Wave 1: High-precision core + controlled terms (all required blocks)
-    w1_hits = []
+    # Wave 1: High-precision core + mirrored controlled terms, tiered Title-First -> Title/Abstract
+    w1_hits: list[str] = []
+    w1_title_priority: list[str] = []
+    w1_abstract_only: list[str] = []
     for r in records:
         m = match_record_to_blocks(r, blocks, use_expanded=False)
         if m["all_required_hit"]:
             cid = r["canonical_id"]
             w1_hits.append(cid)
+            if m["match_tier"] in ("title_exact", "title_assisted"):
+                w1_title_priority.append(cid)
+                retrieved_by_wave[cid].append("wave_1a_title_priority")
+            else:
+                w1_abstract_only.append(cid)
             retrieved_by_wave[cid].append("wave_1_core")
             match_details[cid] = m
     wave_logs.append({
         "wave": 1,
-        "name": "high_precision_core",
-        "queries": build_database_queries(plan, include_expanded=False),
+        "name": "high_precision_core_title_first",
+        "queries": build_database_queries(clean_plan, include_expanded=False),
         "hit_count": len(w1_hits),
+        "title_priority_hits": len(w1_title_priority),
+        "abstract_only_hits": len(w1_abstract_only),
         "hit_ids": w1_hits,
     })
     if not w1_hits:
@@ -326,7 +560,7 @@ def run_multi_wave_retrieval(
 
     # Wave 2b: Bidirectional snowballing from Wave 1 + explicit seed_identifiers
     seed_ids = list(w1_hits)
-    for sid in plan.get("seed_identifiers") or []:
+    for sid in clean_plan.get("seed_identifiers") or []:
         s_low = str(sid).strip().lower()
         for r in records:
             if s_low in {r["canonical_id"].lower(), (r.get("doi") or "").lower(), (r.get("pmid") or "").lower()}:
@@ -353,7 +587,7 @@ def run_multi_wave_retrieval(
     wave_logs.append({
         "wave": 2,
         "name": "synonym_expansion_and_bidirectional_snowball",
-        "queries": build_database_queries(plan, include_expanded=True),
+        "queries": build_database_queries(clean_plan, include_expanded=True),
         "seed_ids": seed_ids,
         "reverse_mined_terms": mined_terms,
         "synonym_new_hits": len(w2_term_hits),
@@ -361,7 +595,7 @@ def run_multi_wave_retrieval(
         "hit_ids": list(dict.fromkeys(w2_term_hits + snowball_hits)),
     })
 
-    # Wave 3: Gap-fill / relaxation fallback if recall is sparse (< 3 hits) or any block matched partially
+    # Wave 3: Gap-fill / relaxation fallback if recall is sparse
     w3_hits = []
     if len(retrieved_by_wave) < min(2, len(records)):
         for r in records:
@@ -380,6 +614,8 @@ def run_multi_wave_retrieval(
     })
 
     return {
+        "sanitized_plan": clean_plan,
+        "plan_audit": plan_audit,
         "wave_logs": wave_logs,
         "retrieved_by_wave": dict(retrieved_by_wave),
         "match_details": match_details,
