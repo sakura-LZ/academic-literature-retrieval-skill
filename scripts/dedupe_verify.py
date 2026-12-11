@@ -135,6 +135,26 @@ def _merge_into(canonical: dict[str, Any], incoming: dict[str, Any], reason: str
     if isinstance(ic, int) and (not isinstance(cc, int) or ic > cc):
         canonical["citation_count"] = ic
 
+    # Dual-track publication dates (EPUB vs Print): prefer more granular ISO date, log year conflicts
+    for date_field, year_field in (("epub_date", "epub_year"), ("print_pub_date", "print_year")):
+        cd = canonical.get(date_field) or ""
+        id_ = incoming.get(date_field) or ""
+        if id_ and (not cd or len(str(id_)) > len(str(cd))):
+            canonical[date_field] = id_
+        cy, iy = canonical.get(year_field), incoming.get(year_field)
+        if not cy and iy:
+            canonical[year_field] = iy
+        elif cy and iy and int(cy) != int(iy):
+            canonical["conflicts"].append({
+                "field": year_field,
+                "retained_value": iy if incoming_higher else cy,
+                "retained_source": i_src if incoming_higher else c_src,
+                "conflicting_value": cy if incoming_higher else iy,
+                "conflicting_source": c_src if incoming_higher else i_src,
+            })
+            if incoming_higher:
+                canonical[year_field] = iy
+
 
 def deduplicate_and_audit(
     raw_records: list[dict[str, Any]],
@@ -231,6 +251,16 @@ def deduplicate_and_audit(
             rec["anomalies"].append("METADATA_CONFLICT")
         if rec.get("is_retracted"):
             rec["anomalies"].append("RETRACTED_OR_WITHDRAWN")
+        ey, py = rec.get("epub_year"), rec.get("print_year")
+        if isinstance(ey, int) and isinstance(py, int) and ey != py:
+            rec["anomalies"].append("DATE_TRACK_DISCREPANCY")
+            rec["conflicts"].append({
+                "field": "publication_date_track",
+                "retained_value": f"epub:{rec.get('epub_date') or ey}",
+                "retained_source": "epub_track",
+                "conflicting_value": f"print:{rec.get('print_pub_date') or py}",
+                "conflicting_source": "print_track",
+            })
 
     summary = {
         "raw_record_count": len(raw_records),
